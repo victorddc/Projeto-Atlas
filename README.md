@@ -1,7 +1,11 @@
-# Projeto Atlas — fontes recuperados
+# Projeto Atlas — reconstrução de fontes
 
-Esta branch reúne os arquivos de código mais recentes que localizei nos backups do OneDrive: interface e serviços de 12/09/2026 e reconstrução/ML de 13/09/2026.
+Aplicação para visualização de eventos TrackML e reconstrução de trajetórias com uma EdgeGNN. Esta cópia reúne os fontes recuperados dos backups do OneDrive e os módulos ausentes reimplementados a partir dos bytecodes disponíveis e das interfaces usadas pelo restante do projeto.
 
-**Esta cópia é parcial e não executa sozinha.** Faltam módulos importados pelo código que não foram encontrados como fonte: `services/training_library.py`, `ml/continual_training.py`, `ml/reconstruction_metrics.py`, `ml/training_protocol.py`, `ml/reconstruction_diagnostics.py` e `utils/training_lock.py`. O OneDrive contém apenas arquivos compilados para alguns deles; eles não foram tratados como substitutos do código-fonte. Também não foram encontrados todos os requisitos, testes e scripts mencionados nos relatórios.
+## Estado desta branch
 
-A branch principal `main` foi preservada sem alterações. Esta branch não inclui ambientes virtuais, dados CSV do TrackML, checkpoints de treinamento nem arquivos temporários.
+Os módulos recuperados do backup são de 12–13/09/2026. Os seis módulos que não tinham fonte foram reimplementados: `ml/continual_training.py`, `ml/reconstruction_metrics.py`, `ml/training_protocol.py`, `ml/reconstruction_diagnostics.py`, `services/training_library.py` e `utils/training_lock.py`. As versões reimplementadas preservam as interfaces e regras observadas, mas não são uma restauração literal dos arquivos originais.
+
+Esta branch é uma recuperação de trabalho, não uma versão validada para apresentação. A fonte das dependências, testes e scripts que não foram localizados continua ausente. A aplicação e os treinos precisam de validação funcional antes de serem considerados reproduzíveis. Não foram incluídos dados CSV, ambientes virtuais nem checkpoints de treinamento.
+
+A branch `main` permanece preservada. Esta branch contém os arquivos recuperados e reimplementados para revisão isolada.
