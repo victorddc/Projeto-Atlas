@@ -1,7 +1,7 @@
-# Projeto Atlas
+# Projeto Atlas — fontes recuperados
 
-Cópia do projeto usada como versão inicial de referência. Os arquivos de código desta cópia têm datas de maio de 2026.
+Esta branch reúne os arquivos de código mais recentes que localizei nos backups do OneDrive: interface e serviços de 12/09/2026 e reconstrução/ML de 13/09/2026.
 
-A cópia contém a aplicação em `core/app.py` e as páginas em `templates/`. Ela não contém um arquivo `main.py`.
+**Esta cópia é parcial e não executa sozinha.** Faltam módulos importados pelo código que não foram encontrados como fonte: `services/training_library.py`, `ml/continual_training.py`, `ml/reconstruction_metrics.py`, `ml/training_protocol.py`, `ml/reconstruction_diagnostics.py` e `utils/training_lock.py`. O OneDrive contém apenas arquivos compilados para alguns deles; eles não foram tratados como substitutos do código-fonte. Também não foram encontrados todos os requisitos, testes e scripts mencionados nos relatórios.
 
-Esta publicação preserva esta cópia antiga. Os fontes mais recentes poderão ser enviados depois como atualização do mesmo repositório.
+A branch principal `main` foi preservada sem alterações. Esta branch não inclui ambientes virtuais, dados CSV do TrackML, checkpoints de treinamento nem arquivos temporários.

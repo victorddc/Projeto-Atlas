@@ -1,0 +1,39 @@
+.workspace > .quick-controls { top:10px; right:16px; display:flex; flex-wrap:wrap; justify-content:flex-end; gap:5px; max-width:calc(100% - 32px); z-index:35; }
+.workspace > .quick-controls .quick-button { display:block; font-size:10px; padding:7px 9px; }
+.collision-stage { flex-basis:100%; text-align:right; color:#91c5d1; font-size:9px; padding-right:3px; pointer-events:none; }
+.workspace [hidden] { display:none !important; }
+.chart-group { width:410px; height:330px; min-width:310px; min-height:220px; max-width:calc(100% - 16px); max-height:calc(100% - 16px); resize:both; overflow:hidden; pointer-events:auto; display:flex; flex-direction:column; }
+.chart-group > .panel-head { flex:0 0 38px; min-height:38px; padding:5px 10px; gap:8px; }
+.chart-group-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; }
+.chart-actions { display:flex; gap:2px; flex-shrink:0; }
+.chart-tool { width:24px; height:25px; border:1px solid transparent; border-radius:4px; background:transparent; color:#91bccd; cursor:pointer; font-size:15px; }
+.chart-tool:hover, .chart-tool:focus-visible { border-color:#2bdddf; color:#d5ffff; background:#0f3544; }
+.chart-group > .panel-body { display:flex; flex-direction:column; flex:1; min-height:0; height:auto; padding:0; overflow:hidden; }
+.chart-group .analytics-tabs { flex:0 0 auto; min-height:32px; overflow-x:auto; }
+.chart-group .analytics-tab { touch-action:none; cursor:grab; white-space:nowrap; }
+.chart-group .analytics-tab:active { cursor:grabbing; }
+.chart-group .analytics-pane { display:none; height:auto; min-height:0; flex:1; padding:8px; overflow:auto; }
+.chart-group .analytics-pane.active { display:flex; flex-direction:column; }
+.chart-group .analytics-pane > canvas { flex:1; min-height:80px; height:0; width:100%; }
+.chart-group .analytics-legend, .chart-group .heat-summary, .chart-group .heat-controls { flex:0 0 auto; }
+.chart-group .composition-layout { flex:1; min-height:0; }
+.chart-group .composition-row { background:transparent; border:1px solid #214454; color:#b7d8e7; border-radius:4px; cursor:pointer; }
+.chart-group .composition-row:hover { background:#113342; border-color:#38cfcd; }
+.chart-group .stats-content { overflow:auto; }
+.hud-panel.chart-group.minimized { width:330px !important; min-width:280px !important; height:38px !important; min-height:38px; resize:none; }
+.hud-panel.chart-group.minimized .panel-head { padding:5px 10px; justify-content:space-between; }
+.hud-panel.chart-group.minimized .panel-head > .chart-group-title { display:block; }
+.chart-group.minimized > .panel-body { display:none; }
+.chart-drop-target { outline:2px solid #39f0df; box-shadow:0 0 32px #1bdbc855; }
+.chart-drag-ghost { position:fixed; z-index:100000; pointer-events:none; padding:10px 15px; color:#cffff7; border:1px solid #30e5d6; border-radius:6px; background:#072332ed; font:12px system-ui; box-shadow:0 10px 32px #0009; }
+.chart-library { width:360px; right:20px; top:104px; max-height:calc(100% - 120px); overflow:auto; }
+.chart-library .window-body { display:flex; flex-direction:column; gap:13px; }
+.chart-help { color:#91adbf; font-size:11px; line-height:1.6; margin:0; }
+.chart-choices { display:grid; gap:6px; }
+.chart-choice { display:flex; align-items:center; gap:10px; background:#0c2836; padding:9px; border:1px solid #27424e; border-radius:5px; cursor:pointer; font-size:12px; }
+.chart-choice input { accent-color:#2bdec8; width:16px; height:16px; }
+.chart-choice small { display:block; color:#87a5b9; font-size:10px; margin-top:3px; }
+.chart-destination { display:grid; gap:6px; color:#afccd8; font-size:11px; }
+.chart-destination select { width:100%; background:#0a2332; color:#c2e4ed; border:1px solid #345162; padding:8px; border-radius:4px; }
+.chart-announcement { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+@media (max-width:760px) { .workspace > .quick-controls { top:55px; right:8px; max-width:calc(100% - 16px); } .workspace > .quick-controls .quick-button { padding:6px; font-size:9px; } .chart-group { min-width:280px; } }

@@ -1,0 +1,106 @@
+{
+  "variant": "legacy_fit_0.10_split",
+  "status": "selected_on_validation",
+  "frozen_at": "2026-09-12T03:42:38.313276+00:00",
+  "model_sha256": "56248f1cbd934caeb10dd61efabf19ba60982b1b6eb289ae911313fa2ec58850",
+  "code_sha256": {
+    "ml/gnn_particle_classifier.py": "c6b6ed6cf24b43b6ebcf625f3bd353b3fc96730a259fa63baab0ac31fa8070e9",
+    "ml/track_decoder.py": "507d74bd5ed94e9cc901b4f363f18681b45d33d18c684794799974048e12e341",
+    "ml/trajectory_quality.py": "a848ff8dd7119658e032d9e174364ac457573e7ed30ef5ef5b49ef4be1b28dde",
+    "ml/trackml_scoring.py": "86b66c76945a2757650e7d6f73751c10f0a05848f7f035532d3c0ea5b676e9f7",
+    "utils/trackml_reader.py": "8f4c153a0184cd75f26ae41101c16ff0cccb95efeaa74e16040dc7be8ea4fc52"
+  },
+  "split_id": "c198c59d143b06ba7211",
+  "selection_metric": "mean full-event TrackML score on validation",
+  "configuration": {
+    "pool": "legacy",
+    "residual_limit": 0.1,
+    "disjoint": true,
+    "split_conflicts": true
+  },
+  "validation_report": "reports\\reconstruction_validation_56248f1cbd93_4sectors.json",
+  "validation_report_sha256": "7a2b2bd7b98b56fc490f2c596438f2a043cce7cd913de8d0ba38e6d7616ef3ed",
+  "validation_events": [
+    "000001007",
+    "000001021",
+    "000001027",
+    "000001082",
+    "000001085",
+    "000001087"
+  ],
+  "summary": {
+    "trackml_score": 0.0029363820095979543,
+    "efficiency_event": 0.0025747095834038783,
+    "fake_rate": 0.8649481097133469,
+    "track_f1": 0.005052397999407013,
+    "track_precision": 0.13505189028665307,
+    "decoder_seconds": 25.3804515000035
+  },
+  "baseline": {
+    "trackml_score": 0.002757611139602477,
+    "efficiency_event": 0.0023599185513585664,
+    "fake_rate": 0.9239295217450899,
+    "track_f1": 0.004575434741696437,
+    "track_precision": 0.07607047825491002,
+    "decoder_seconds": 25.417229733337688
+  },
+  "paired_comparison": {
+    "trackml_score": {
+      "mean_difference": 0.00017877086999547754,
+      "bootstrap_95_ci": [
+        -0.00037282614070753274,
+        0.0005923686887690623
+      ]
+    },
+    "efficiency_event": {
+      "mean_difference": 0.0002147910320453121,
+      "bootstrap_95_ci": [
+        -0.00017626561580928672,
+        0.0005792377738877996
+      ]
+    },
+    "fake_rate": {
+      "mean_difference": -0.05898141203174306,
+      "bootstrap_95_ci": [
+        -0.08223139844585979,
+        -0.03410696877432157
+      ]
+    },
+    "track_f1": {
+      "mean_difference": 0.0004769632577105759,
+      "bootstrap_95_ci": [
+        -0.00030018741530199634,
+        0.0011979389860415194
+      ]
+    },
+    "track_precision": {
+      "mean_difference": 0.058981412031743057,
+      "bootstrap_95_ci": [
+        0.034106968774321546,
+        0.08223139844585979
+      ]
+    }
+  },
+  "test_events": [
+    "000001068",
+    "000001069",
+    "000001123",
+    "000001130",
+    "000001132",
+    "000001150",
+    "000001158",
+    "000001172",
+    "000001210",
+    "000001213",
+    "000001229",
+    "000001230",
+    "000001237",
+    "000001264",
+    "000001276",
+    "000001288",
+    "000001293",
+    "000001297"
+  ],
+  "test_sectors": 4,
+  "note": "Decoder fixed before final test. Future neural weights require a new evaluation; the training promotion guard measures edges only."
+}

@@ -884,10 +884,12 @@
       const DEG = Math.PI / 180;
       const canvas = document.getElementById("gl");
       const gl = canvas.getContext("webgl2", {
-        antialias: true,
+        antialias: false,
         alpha: false,
         depth: true,
         stencil: false,
+        preserveDrawingBuffer: false,
+        failIfMajorPerformanceCaveat: false,
         powerPreference: "high-performance"
       });
 
@@ -899,7 +901,95 @@
       const axisCanvas = document.getElementById("axis");
       const axisCtx = axisCanvas.getContext("2d");
       const labelLayer = document.getElementById("labelLayer");
-      const DPR = Math.min(2, window.devicePixelRatio || 1);
+      let glContextLost = false;
+      const rendererInfo = gl.getExtension("WEBGL_debug_renderer_info");
+      const rendererName = rendererInfo
+        ? String(gl.getParameter(rendererInfo.UNMASKED_RENDERER_WEBGL) || "")
+        : "";
+      const softwareRenderer = /swiftshader|llvmpipe|software/i.test(rendererName);
+      const QUALITY_PROFILES = {
+        performance: { softwareDpr: 0.50, hardwareDpr: 0.62, softwareFps: 20, hardwareFps: 24 },
+        standard: { softwareDpr: 0.62, hardwareDpr: 0.82, softwareFps: 24, hardwareFps: 30 },
+        high: { softwareDpr: 0.72, hardwareDpr: 1.05, softwareFps: 30, hardwareFps: 45 },
+        ultra: { softwareDpr: 0.82, hardwareDpr: 1.35, softwareFps: 36, hardwareFps: 60 }
+      };
+      let qualityProfile = "standard";
+      let DPR = Math.min(softwareRenderer ? 0.62 : 0.82, window.devicePixelRatio || 1);
+      let targetFrameMs = softwareRenderer ? (1000 / 24) : (1000 / 30);
+      let lastRenderedAt = -Infinity;
+      let renderListKey = "";
+      let cachedVisible = [];
+      let cachedOpaque = [];
+      let cachedTransparent = [];
+      let cachedEvent = [];
+      let cachedOpaquePlan = null;
+      let cachedTransparentPlan = null;
+      let cachedWirePlan = null;
+      let lastTransparentSortAt = -Infinity;
+      let lifecycleActive = true;
+      let canvasIntersecting = true;
+      let canvasActive = true;
+      let frameRequest = 0;
+
+      function recommendedQualityProfile() {
+        if (softwareRenderer) return "performance";
+        const cores = Number(navigator.hardwareConcurrency || 4);
+        const memory = Number(navigator.deviceMemory || 0);
+        if (cores >= 20 && (!memory || memory >= 16)) return "ultra";
+        if (cores >= 10 && (!memory || memory >= 8)) return "high";
+        if (cores <= 4 || (memory && memory <= 4)) return "performance";
+        return "standard";
+      }
+
+      function setQualityProfile(rawProfile) {
+        const profile = Object.prototype.hasOwnProperty.call(QUALITY_PROFILES, rawProfile) ? rawProfile : "standard";
+        const config = QUALITY_PROFILES[profile];
+        qualityProfile = profile;
+        DPR = Math.min(softwareRenderer ? config.softwareDpr : config.hardwareDpr, window.devicePixelRatio || 1);
+        const fps = softwareRenderer ? config.softwareFps : config.hardwareFps;
+        targetFrameMs = 1000 / Math.max(1, fps);
+        resize();
+        lastRenderedAt = -Infinity;
+        requestNextFrame();
+        document.body.dataset.qualityProfile = profile;
+        return { profile, dpr: DPR, fps, recommended: recommendedQualityProfile() };
+      }
+
+      function requestNextFrame() {
+        if (!frameRequest && !glContextLost && canvasActive && !document.hidden) {
+          frameRequest = requestAnimationFrame(frame);
+        }
+      }
+
+      function updateCanvasActivity() {
+        canvasActive = lifecycleActive && canvasIntersecting;
+        if (canvasActive) {
+          lastTime = performance.now();
+          requestNextFrame();
+        }
+      }
+
+      if ("IntersectionObserver" in window) {
+        new IntersectionObserver((entries) => {
+          canvasIntersecting = entries.some((entry) => entry.isIntersecting && entry.intersectionRatio > 0);
+          updateCanvasActivity();
+        }, { threshold: 0.001 }).observe(canvas);
+      }
+      document.addEventListener("visibilitychange", updateCanvasActivity);
+
+      canvas.addEventListener("webglcontextlost", event => {
+        event.preventDefault();
+        glContextLost = true;
+        const loading = document.getElementById("loading");
+        if (loading) {
+          loading.style.display = "block";
+          loading.textContent = "Reiniciando contexto WebGL";
+        }
+      }, false);
+
+      canvas.addEventListener("webglcontextrestored", () => {
+        window.location.reload();
+      }, false);
 
       const groups = new Map();
       const objects = [];
@@ -926,6 +1016,7 @@
         playing: true,
         eventStart: performance.now(),
         pausedPhase: 0,
+        externalTracks: false,
         focusedParticle: null,
         focusPulseStart: 0,
         section: 0,
@@ -942,7 +1033,8 @@
         grid: true,
         activeUiTypes: null,
         particlePickMode: false,
-        pauseWaveStart: 0
+        pauseWaveStart: 0,
+        trackXray: true
       };
 
       const EVENT_TIMING = {
@@ -1395,6 +1487,10 @@
           color += vec3(0.64, 0.75, 1.0) * rim * 0.38 * uSceneDim;
           color += base * uGlow * (0.55 + uPulse * 0.95);
           color += vec3(0.0, 0.95, 0.62) * uSelected * 0.22;
+          // Preserve the class hue when emissive tracks exceed the display range.
+          // Component-wise clipping made cyan, yellow and green tracks look white.
+          float peak = max(max(color.r, color.g), color.b);
+          if (uGlow > 1.2 && peak > 1.0) color /= peak;
           outColor = vec4(color, uColor.a);
         }
       `;
@@ -1452,7 +1548,7 @@
       initUi();
       initProjectBridge();
       resize();
-      requestAnimationFrame(frame);
+      requestNextFrame();
 
       window.addEventListener("resize", resize);
 
@@ -1469,6 +1565,7 @@
         window.Atlas3D = {
           setTracks: setEventTracks,
           setPlaying: setPlayingState,
+          setEventProgress: setEventProgressState,
           setAutoSpin: setAutoSpinState,
           resetCamera: resetCameraView,
           clearFocus: clearParticleFocus,
@@ -1481,6 +1578,8 @@
           setParticlePickMode: setParticlePickModeState,
           setGrid: setGridState,
           setOpacity: setOpacityState,
+          setTrackXray: setTrackXrayState,
+          setQuality: setQualityProfile,
           setFullscreenUi,
           setGroupVisible: setGroupVisibleState,
           resetGroups: resetGroupVisibilityState,
@@ -1490,6 +1589,29 @@
             visible: group.visible,
             count: group.count
           })),
+          getDiagnostics: () => ({
+             renderer: rendererName,
+             softwareRenderer,
+             qualityProfile,
+             recommendedQuality: recommendedQualityProfile(),
+             devicePixelRatio: DPR,
+             targetFps: Math.round(1000 / targetFrameMs),
+            objects: objects.length,
+            visible: cachedVisible.length,
+            opaque: cachedOpaque.length,
+            transparent: cachedTransparent.length,
+            opaqueMerged: cachedOpaquePlan ? cachedOpaquePlan.mergedBatches.length : 0,
+            opaqueSingles: cachedOpaquePlan ? cachedOpaquePlan.singles.length : 0,
+            transparentMerged: cachedTransparentPlan ? cachedTransparentPlan.mergedBatches.length : 0,
+            transparentSingles: cachedTransparentPlan ? cachedTransparentPlan.singles.length : 0,
+            transparentSingleGroups: cachedTransparentPlan
+              ? Object.entries(cachedTransparentPlan.singles.reduce((counts, obj) => {
+                  counts[obj.group] = (counts[obj.group] || 0) + 1;
+                  return counts;
+                }, {})).sort((a, b) => b[1] - a[1]).slice(0, 8)
+              : [],
+            lineStrips: cachedVisible.filter((obj) => obj.mode === "lineStrip").length
+          }),
           getState: () => ({
             tracks: eventParticles.length,
             playing: settings.playing,
@@ -1500,18 +1622,25 @@
             particlePickMode: settings.particlePickMode,
             grid: settings.grid,
             section: settings.section,
+            trackXray: settings.trackXray,
             focusedParticle: settings.focusedParticle,
-            embedded: document.body.classList.contains("embedded"),
-            fullscreenUi: document.body.classList.contains("fullscreen-ui")
-          })
+             embedded: document.body.classList.contains("embedded"),
+             fullscreenUi: document.body.classList.contains("fullscreen-ui"),
+             qualityProfile
+           })
         };
 
         window.addEventListener("message", (event) => {
           const msg = event.data || {};
           if (!msg || msg.source !== "atlas-parent") return;
           const payload = msg.payload || {};
-          if (msg.type === "setTracks") setEventTracks(payload);
+          if (msg.type === "lifecycle") {
+            lifecycleActive = payload.active !== false;
+            updateCanvasActivity();
+          }
+          else if (msg.type === "setTracks") setEventTracks(payload);
           else if (msg.type === "setPlaying") setPlayingState(payload.playing);
+          else if (msg.type === "setEventProgress") setEventProgressState(payload.progress);
           else if (msg.type === "setAutoSpin") setAutoSpinState(payload.autoSpin);
           else if (msg.type === "resetCamera") resetCameraView(false);
           else if (msg.type === "clearFocus") {
@@ -1527,6 +1656,8 @@
           else if (msg.type === "setParticlePickMode") setParticlePickModeState(payload.enabled);
           else if (msg.type === "setGrid") setGridState(payload.enabled);
           else if (msg.type === "setOpacity") setOpacityState(payload.value);
+          else if (msg.type === "setTrackXray") setTrackXrayState(payload.enabled);
+          else if (msg.type === "setQuality") setQualityProfile(payload.profile);
           else if (msg.type === "setFullscreenUi") setFullscreenUi(payload.active);
           else if (msg.type === "setGroupVisible") setGroupVisibleState(payload.group, payload.visible);
           else if (msg.type === "resetGroups") resetGroupVisibilityState();
@@ -1535,10 +1666,17 @@
         document.addEventListener("fullscreenchange", () => {
           setFullscreenUi(!!document.fullscreenElement || !document.body.classList.contains("embedded"));
         });
+        document.addEventListener("keydown", (event) => {
+          if (event.key === "Escape" && embedded && document.body.classList.contains("fullscreen-ui")) {
+            postAtlasParent("toggleFullscreen", {});
+          }
+        });
       }
 
       function setFullscreenUi(active) {
         document.body.classList.toggle("fullscreen-ui", !!active);
+        const button = document.getElementById("fullTool");
+        if (button) button.setAttribute("aria-label", active ? "Sair da tela cheia" : "Tela cheia");
       }
 
       function postAtlasParent(type, payload = {}) {
@@ -1562,6 +1700,16 @@
         }
         const playButton = document.getElementById("playButton");
         if (playButton) playButton.classList.toggle("active", settings.playing);
+      }
+
+      function setEventProgressState(progress) {
+        const numeric = Number(progress);
+        if (!Number.isFinite(numeric)) return;
+        settings.playing = false;
+        settings.pausedPhase = clamp(numeric, 0, 0.98);
+        settings.pauseWaveStart = 0;
+        const playButton = document.getElementById("playButton");
+        if (playButton) playButton.classList.remove("active");
       }
 
       function setAutoSpinState(autoSpin) {
@@ -1638,6 +1786,10 @@
         const valueLabel = document.getElementById("opacityValue");
         if (range) range.value = Math.round(settings.opacity * 100);
         if (valueLabel) valueLabel.textContent = `${Math.round(settings.opacity * 100)}%`;
+      }
+
+      function setTrackXrayState(enabled) {
+        settings.trackXray = !!enabled;
       }
 
       function setGroupVisibleState(groupId, visible) {
@@ -2159,17 +2311,6 @@
       }
 
       function buildItkDetectorGeometry() {
-        addMesh({
-          name: "Tubo de feixe do ponto de interação",
-          group: "itkPixel",
-          geom: cylinderXGeom("itk-beam-pipe", 32, 1, 0, TAU, true),
-          model: compose([0, 0, 0], [0, 0, 0], [8.9, 0.075, 0.075]),
-          material: palette.purpleGlass,
-          center: [0, 0, 0],
-          radius: 4.5,
-          wire: false
-        });
-
         const pixelLayers = [
           { r: 0.24, count: 18, x: 19, size: [0.12, 0.025, 0.045], mat: palette.red },
           { r: 0.35, count: 24, x: 21, size: [0.14, 0.026, 0.052], mat: palette.blue },
@@ -2661,29 +2802,29 @@
         if (clean.length < 2) return null;
         const record = { id, name, points: clean, material, meta };
         eventParticles.push(record);
-        const step = clean.length > 90 ? 2 : 1;
-        for (let k = 0; k < clean.length - step; k += step) {
-          const a = clean[k];
-          const b = clean[Math.min(clean.length - 1, k + step)];
-          const start = k / (clean.length - 1);
-          const end = Math.min(1, (k + step) / (clean.length - 1));
-          const obj = addRod(a, b, radius, material, "event", `${name} trilha ${k}`);
-          obj.noDepth = true;
-          obj.noCut = true;
-          obj.eventPath = true;
-          obj.eventParticle = id;
-          obj.eventStart = start;
-          obj.eventEnd = end;
-          obj.eventMid = (start + end) * 0.5;
-          eventPathObjects.push(obj);
-        }
-        const headRadius = Math.max(0.009, radius * 3.2);
+        const color = material.hex || "#ffffff";
+        const tagPath = (path) => {
+          path.eventPath = true;
+          path.eventPathLine = true;
+          path.eventParticle = id;
+          path.eventStart = 0;
+          path.eventEnd = 1;
+          path.eventMid = 0.5;
+          path.displayRadius = 0.008;
+          path.ownsGeometry = true;
+          eventPathObjects.push(path);
+        };
+        const path = addLine(`${name} trajetória luminosa`, "event", clean,
+          mat(color, 1.0, clamp(Number(material.glow || 2.8), 2.35, 3.1)),
+          {noDepth:true, noCut:true, label:false});
+        tagPath(path);
+        const headRadius = 0.008;
         const head = addMesh({
           name: `${name} ponto guia`,
           group: "event",
-          geom: sphereGeom(`event-draw-head-${id}`, headRadius, 18, 10),
+          geom: sphereGeom(`event-draw-head-${id}`, headRadius, 10, 6),
           model: compose(clean[0], [0, 0, 0], [1, 1, 1]),
-          material: mat(material.hex || "#ffffff", 0.95, 3.1),
+          material: mat(color, 0.92, 2.2),
           center: clean[0],
           radius: headRadius * 1.6
         });
@@ -2704,6 +2845,12 @@
           if (group) {
             const groupIndex = group.objects.indexOf(obj);
             if (groupIndex >= 0) group.objects.splice(groupIndex, 1);
+          }
+          if (obj.ownsGeometry && obj.geom) {
+            if (obj.geom.posBuffer) gl.deleteBuffer(obj.geom.posBuffer);
+            if (obj.geom.normalBuffer) gl.deleteBuffer(obj.geom.normalBuffer);
+            if (obj.geom.indexBuffer) gl.deleteBuffer(obj.geom.indexBuffer);
+            if (obj.geom.lineBuffer) gl.deleteBuffer(obj.geom.lineBuffer);
           }
         }
         eventPathObjects.length = 0;
@@ -2726,9 +2873,102 @@
         return settings.activeUiTypes.includes(uiType);
       }
 
+      function hasLoadedEventTracks() {
+        return settings.externalTracks || Number(document.body.dataset.atlasTracks || 0) > 0;
+      }
+
       function sanitizeTrackColor(color, fallback) {
         if (typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color.trim())) return color.trim();
         return fallback;
+      }
+
+      function vividTrackColor(color, fallback) {
+        const safe = sanitizeTrackColor(color, fallback);
+        const value = parseInt(safe.slice(1), 16);
+        const channels = [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+        return Math.max(...channels) - Math.min(...channels) < 42 ? fallback : safe;
+      }
+
+      function stabilizeTrackGeometry(points) {
+        const source = (points || []).filter((p) => Array.isArray(p) && p.length >= 3 && p.every(Number.isFinite));
+        if (source.length < 3) return source;
+
+        const unique = [];
+        const seen = new Set();
+        for (const point of source) {
+          const key = point.map((value) => Math.round(value * 10000)).join(":");
+          if (seen.has(key)) continue;
+          seen.add(key);
+          unique.push(point);
+        }
+        if (unique.length < 3) return unique;
+
+        const radius = (point) => Math.hypot(point[0], point[1], point[2]);
+        let oriented = unique.slice();
+        if (radius(oriented[oriented.length - 1]) < radius(oriented[0])) oriented.reverse();
+
+        const sequential = [];
+        for (let i = 1; i < oriented.length; i++) {
+          const distance = dist3(oriented[i - 1], oriented[i]);
+          if (distance > 1e-6) sequential.push(distance);
+        }
+        sequential.sort((a, b) => a - b);
+        const medianStep = sequential[Math.floor(sequential.length / 2)] || 0.08;
+        const minSpacing = Math.max(0.006, Math.min(0.022, medianStep * 0.16));
+        const maxStep = Math.max(0.62, medianStep * 5.5);
+        const outwardTolerance = Math.max(0.028, medianStep * 0.42);
+        const filtered = [oriented[0]];
+        let accumulatedTurn = 0;
+        let previousPhi = Math.atan2(oriented[0][2], oriented[0][1]);
+
+        for (let i = 1; i < oriented.length; i++) {
+          const candidate = oriented[i];
+          const previous = filtered[filtered.length - 1];
+          const step = dist3(previous, candidate);
+          if (step < minSpacing || step > maxStep) continue;
+          if (radius(candidate) + outwardTolerance < radius(previous)) continue;
+
+          const previousNorm = Math.max(radius(previous), 1e-8);
+          const candidateNorm = Math.max(radius(candidate), 1e-8);
+          const originAlignment = dot3(previous, candidate) / (previousNorm * candidateNorm);
+          if (originAlignment < 0.72) continue;
+
+          const phi = Math.atan2(candidate[2], candidate[1]);
+          const deltaPhi = Math.atan2(Math.sin(phi - previousPhi), Math.cos(phi - previousPhi));
+          if (Math.abs(accumulatedTurn + deltaPhi) > 1.55) continue;
+
+          if (filtered.length >= 2) {
+            const incoming = sub3(previous, filtered[filtered.length - 2]);
+            const outgoing = sub3(candidate, previous);
+            const denominator = Math.max(length3(incoming) * length3(outgoing), 1e-8);
+            if (dot3(incoming, outgoing) / denominator < 0.08) continue;
+          }
+          filtered.push(candidate);
+          accumulatedTurn += deltaPhi;
+          previousPhi = phi;
+        }
+        return filtered.length >= 3 ? filtered : oriented.slice(0, Math.min(oriented.length, 3));
+      }
+
+      function smoothTrackCurve(points) {
+        const clean = (points || []).filter((p) => Array.isArray(p) && p.length >= 3 && p.every(Number.isFinite));
+        if (clean.length < 3) return clean;
+        const spaced = [];
+        const minSpacing = 0.018;
+        for (const p of clean) {
+          if (!spaced.length || dist3(spaced[spaced.length - 1], p) >= minSpacing) spaced.push(p);
+        }
+        if (spaced.length < 3) return spaced;
+        const out = [];
+        for (let i = 0; i < spaced.length - 1; i++) {
+          const p1 = spaced[i];
+          const p2 = spaced[i + 1];
+          const segmentLen = dist3(p1, p2);
+          const steps = Math.max(2, Math.min(8, Math.ceil(segmentLen / 0.06)));
+          for (let s = 0; s < steps; s++) out.push(lerp3(p1, p2, s / steps));
+        }
+        out.push(spaced[spaced.length - 1]);
+        return out;
       }
 
       function normalizeTrackPoints(track, scale) {
@@ -2744,9 +2984,14 @@
         const sampled = [];
         for (let i = 0; i < clean.length; i += step) sampled.push(clean[i]);
         if (sampled[sampled.length - 1] !== clean[clean.length - 1]) sampled.push(clean[clean.length - 1]);
-        const mapped = sampled.map((p) => [p[2] * scale, p[1] * scale, p[0] * scale]);
-        if (dist3(mapped[0], [0, 0, 0]) > 0.006) mapped.unshift([0, 0, 0]);
-        return mapped;
+        let mapped = sampled.map((p) => [p[2] * scale, p[1] * scale, p[0] * scale]);
+        mapped = stabilizeTrackGeometry(mapped);
+        // Join the interaction point only for tracks whose first measured hit is
+        // actually near it. Distant fragments must not be pulled across space.
+        if (mapped.length && dist3(mapped[0], [0, 0, 0]) <= 0.34 && dist3(mapped[0], [0, 0, 0]) > 0.006) {
+          mapped.unshift([0, 0, 0]);
+        }
+        return smoothTrackCurve(mapped);
       }
 
       function setEventTracks(payload = {}) {
@@ -2756,18 +3001,20 @@
           return false;
         }
         clearEventParticlePaths();
+        settings.externalTracks = true;
         const scale = Number.isFinite(Number(payload.scale)) ? Number(payload.scale) : 0.01;
-        const palette = ["#00a8ff", "#00ff66", "#ffb300", "#ff00ff", "#ff3030", "#ff6a00", "#00ffff", "#ff008c"];
+        const palette = ["#00d9ff", "#20f58b", "#ffd21f", "#d95cff", "#ff3b64", "#ff8a24", "#00f0dc", "#9c6cff"];
         tracks.forEach((track, index) => {
           const points = normalizeTrackPoints(track, scale);
           if (points.length < 2) return;
-          const color = sanitizeTrackColor(track.color, palette[index % palette.length]);
+          const color = vividTrackColor(track.color, palette[index % palette.length]);
           const typeLabel = track.type || track.uiType || "trajetória";
           const name = track.name || `Trajetória ${index + 1} (${typeLabel})`;
-          addEventParticlePath(name, points, mat(color, 1.0, 1.15), 0.0021, {
+          addEventParticlePath(name, points, mat(color, 1.0, 1.85), 0.001, {
             source: payload.source || "trackml",
             trackId: track.id,
-            uiType: track.uiType
+            uiType: track.uiType,
+            halo: tracks.length <= 36 || index < 24
           });
         });
         if (payload.filters) setTrackFiltersState(payload.filters);
@@ -2798,6 +3045,7 @@
       }
 
       function buildCollisionEvent() {
+        settings.externalTracks = false;
         eventParticles.length = 0;
         const marker = addMesh({
           name: "Pulso da partícula em foco",
@@ -2811,18 +3059,34 @@
         });
         marker.focusPulseMarker = true;
 
-        const beamSegments = 34;
+        const beamSegments = 24;
         for (const side of [-1, 1]) {
-          const material = side > 0 ? mat("#43f8ff", 0.96, 3.6) : mat("#ffd74a", 0.96, 3.4);
+          const color = side > 0 ? "#43f8ff" : "#ffd74a";
           for (let i = 0; i < beamSegments; i++) {
             const t0 = i / beamSegments;
-            const t1 = (i + 0.82) / beamSegments;
+            const t1 = (i + 0.42) / beamSegments;
             const x0 = side * (6.85 * (1 - t0));
             const x1 = side * (6.85 * (1 - t1));
-            const obj = addRod([x0, 0, 0], [x1, 0, 0], 0.035, material, "event", `Feixe ${side > 0 ? "A" : "C"} segmento ${i + 1}`);
+            const obj = addRod([x0, 0, 0], [x1, 0, 0], 0.0024, mat(color, 0.44, 1.45), "event", `Feixe ${side > 0 ? "A" : "C"} segmento ${i + 1}`);
             obj.noDepth = true;
             obj.eventBeam = true;
             obj.beamT = t1;
+            const jitterA = Math.sin((i + 1) * 12.9898 + side * 3.1);
+            const jitterB = Math.cos((i + 1) * 8.233 + side * 5.7);
+            const cloud = addMesh({
+              name: `Nuvem do feixe ${side > 0 ? "A" : "C"} ${i + 1}`,
+              group: "event",
+              geom: sphereGeom("beam-cloud-particle", 0.007, 7, 4),
+              model: compose([(x0 + x1) * 0.5, jitterA * 0.014, jitterB * 0.014], [0,0,0], [1 + Math.abs(jitterA) * 0.7, 0.7, 0.7]),
+              material: mat(color, 0.16, 1.15),
+              center: [(x0 + x1) * 0.5, jitterA * 0.014, jitterB * 0.014],
+              radius: 0.012,
+              noDepth: true,
+              label: false
+            });
+            cloud.eventBeam = true;
+            cloud.eventBeamCloud = true;
+            cloud.beamT = t1;
           }
         }
 
@@ -2838,14 +3102,15 @@
         for (let i = 0; i < 18; i++) {
           const theta = i * TAU / 18 + (i % 2) * 0.18;
           const pitch = -0.6 + (i % 5) * 0.3;
-          const r0 = 0.16 + (i % 3) * 0.05;
+          const side = i % 2 ? 1 : -1;
+          const charge = i % 3 ? 1 : -1;
           const points = [];
           for (let k = 0; k < 130; k++) {
             const t = k / 129;
-            const x = (t - 0.5) * 7.2 * (i % 2 ? 1 : -1);
-            const r = r0 + t * (0.95 + (i % 4) * 0.18);
-            const spin = theta + t * (2.8 + (i % 4) * 0.8);
-            points.push([x, Math.cos(spin) * r + pitch * t * 0.4, Math.sin(spin) * r]);
+            const x = side * t * (1.35 + (i % 4) * 0.18);
+            const r = t * (0.48 + (i % 4) * 0.09);
+            const spin = theta + charge * t * (0.70 + (i % 4) * 0.15);
+            points.push([x, Math.cos(spin) * r + pitch * t * 0.08, Math.sin(spin) * r]);
           }
           addParticlePath(`Trajetória helicoidal ${i + 1}`, points, colors[i % colors.length], 0.003 + (i % 3) * 0.0004);
         }
@@ -2859,9 +3124,9 @@
             const t = k / 89;
             const side = i % 2 ? 1 : -1;
             points.push([
-              side * (0.18 + t * 5.35),
-              y * (0.18 + t * 4.2) + Math.sin(t * Math.PI * 2.2 + theta) * 0.16,
-              z * (0.18 + t * 4.7) + Math.cos(t * Math.PI * 1.8 + theta) * 0.16
+              side * t * (1.8 + (i % 3) * 0.18),
+              y * t * 1.65 + Math.sin(t * Math.PI * 1.35 + theta) * 0.035 * t,
+              z * t * 1.75 + Math.cos(t * Math.PI * 1.2 + theta) * 0.035 * t
             ]);
           }
           addParticlePath(`Jato de partículas ${i + 1}`, points, colors[(i + 2) % colors.length], 0.0035);
@@ -3360,6 +3625,50 @@
         return geom;
       }
 
+      function tubePathGeom(key, points, radius, sides) {
+        const p = [];
+        const n = [];
+        const idx = [];
+        const ringSides = Math.max(4, sides || 6);
+        let frameNormal = null;
+        for (let i = 0; i < points.length; i++) {
+          const prev = points[Math.max(0, i - 1)];
+          const next = points[Math.min(points.length - 1, i + 1)];
+          let tangent = normalize3(sub3(next, prev));
+          if (length3(tangent) < 1e-6) tangent = [1, 0, 0];
+          if (frameNormal) {
+            const projected = sub3(frameNormal, mul3(tangent, dot3(frameNormal, tangent)));
+            frameNormal = length3(projected) > 1e-5 ? normalize3(projected) : null;
+          }
+          if (!frameNormal) {
+            const helper = Math.abs(tangent[1]) < 0.88 ? [0, 1, 0] : [0, 0, 1];
+            frameNormal = normalize3(cross3(tangent, helper));
+          }
+          const binormal = normalize3(cross3(tangent, frameNormal));
+          for (let side = 0; side < ringSides; side++) {
+            const angle = TAU * side / ringSides;
+            const radial = add3(mul3(frameNormal, Math.cos(angle)), mul3(binormal, Math.sin(angle)));
+            const vertex = add3(points[i], mul3(radial, radius));
+            p.push(vertex[0], vertex[1], vertex[2]);
+            n.push(radial[0], radial[1], radial[2]);
+          }
+        }
+        for (let segment = 0; segment < points.length - 1; segment++) {
+          for (let side = 0; side < ringSides; side++) {
+            const nextSide = (side + 1) % ringSides;
+            const a = segment * ringSides + side;
+            const b = segment * ringSides + nextSide;
+            const c = (segment + 1) * ringSides + side;
+            const d = (segment + 1) * ringSides + nextSide;
+            idx.push(a, c, b, b, c, d);
+          }
+        }
+        const geom = uploadGeometry(p, n, idx, null, false);
+        geom.pathSegments = Math.max(1, points.length - 1);
+        geom.pathIndicesPerSegment = ringSides * 6;
+        return geom;
+      }
+
       function lineGeom(key, points) {
         const p = [];
         const n = [];
@@ -3370,29 +3679,41 @@
         return uploadGeometry(p, n, null, null);
       }
 
-      function uploadGeometry(positions, normals, indices, lines) {
+      function uploadGeometry(positions, normals, indices, lines, retainCpu = true) {
+        const positionData = positions instanceof Float32Array ? positions : new Float32Array(positions);
+        const normalData = normals instanceof Float32Array ? normals : new Float32Array(normals);
+        const indexData = indices && indices.length
+          ? (indices instanceof Uint32Array ? indices : new Uint32Array(indices))
+          : null;
+        const lineData = lines && lines.length
+          ? (lines instanceof Uint32Array ? lines : new Uint32Array(lines))
+          : null;
         const geom = {
-          vertexCount: positions.length / 3,
+          vertexCount: positionData.length / 3,
           posBuffer: gl.createBuffer(),
           normalBuffer: gl.createBuffer(),
           indexBuffer: null,
           lineBuffer: null,
-          indexCount: indices ? indices.length : 0,
-          lineCount: lines ? lines.length : 0
+          indexCount: indexData ? indexData.length : 0,
+          lineCount: lineData ? lineData.length : 0,
+          cpuPositions: retainCpu ? positionData : null,
+          cpuNormals: retainCpu ? normalData : null,
+          cpuIndices: retainCpu ? indexData : null,
+          cpuLines: retainCpu ? lineData : null
         };
         gl.bindBuffer(gl.ARRAY_BUFFER, geom.posBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.STATIC_DRAW);
+        gl.bufferData(gl.ARRAY_BUFFER, positionData, gl.STATIC_DRAW);
         gl.bindBuffer(gl.ARRAY_BUFFER, geom.normalBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(normals), gl.STATIC_DRAW);
-        if (indices && indices.length) {
+        gl.bufferData(gl.ARRAY_BUFFER, normalData, gl.STATIC_DRAW);
+        if (indexData) {
           geom.indexBuffer = gl.createBuffer();
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, geom.indexBuffer);
-          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices), gl.STATIC_DRAW);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indexData, gl.STATIC_DRAW);
         }
-        if (lines && lines.length) {
+        if (lineData) {
           geom.lineBuffer = gl.createBuffer();
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, geom.lineBuffer);
-          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(lines), gl.STATIC_DRAW);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, lineData, gl.STATIC_DRAW);
         }
         return geom;
       }
@@ -3410,9 +3731,13 @@
         const dynamicAlpha = eventAlphaForObject(obj);
         if (dynamicAlpha <= 0.001) return;
         let alpha = material.alpha * dynamicAlpha;
+        if (obj.group !== "event" && obj.group !== "grid") {
+          alpha *= settings.opacity / 0.72;
+        }
         if (settings.ghost && (obj.group === "cavern" || obj.group === "muons" || obj.group === "platforms" || obj.group === "walkways" || obj.group === "towers" || obj.group === "hsPlatform" || obj.group === "hoPlatform")) {
           alpha *= settings.opacity;
         }
+        alpha = clamp(alpha, 0.01, 1);
         if (isExplodeScaffoldGroup(obj.group)) {
           alpha *= 1 - clamp((settings.explode - 0.54) / 0.38, 0, 1);
         }
@@ -3424,7 +3749,7 @@
         gl.uniform1f(loc.selected, selected);
         gl.uniform1f(loc.pulse, pulse);
         gl.uniform1f(loc.glow, eventGlowForObject(obj));
-        gl.uniform1f(loc.sceneDim, obj.group === "event" ? 1.08 : (settings.event ? eventState.dim : 0.68));
+        gl.uniform1f(loc.sceneDim, obj.group === "event" ? 1.24 : (settings.event ? eventState.dim : 0.68));
         gl.uniform1i(loc.cutOn, settings.section > 0.01 && obj.group !== "event" && !obj.noCut ? 1 : 0);
 
         const offset = explodeOffset(obj.group, obj.center);
@@ -3446,10 +3771,268 @@
         }
 
         if (obj.mode === "lineStrip") {
-          gl.drawArrays(gl.LINE_STRIP, 0, geom.vertexCount);
+          let count = geom.vertexCount;
+          if (obj.eventPathLine) {
+            const reveal = hasLoadedEventTracks() ? 1 : eventState.reveal;
+            count = Math.min(geom.vertexCount, Math.max(2, Math.ceil(geom.vertexCount * clamp(reveal, 0, 1))));
+          }
+          gl.lineWidth(1);
+          gl.drawArrays(gl.LINE_STRIP, 0, count);
+          if (obj.eventPathLine) gl.lineWidth(1);
+        } else if (obj.mode === "lines" && geom.lineBuffer) {
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, geom.lineBuffer);
+          gl.drawElements(gl.LINES, geom.lineCount, gl.UNSIGNED_INT, 0);
         } else if (geom.indexBuffer) {
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, geom.indexBuffer);
-          gl.drawElements(gl.TRIANGLES, geom.indexCount, gl.UNSIGNED_INT, 0);
+          let indexCount = geom.indexCount;
+          if (obj.eventPathTube && geom.pathSegments && geom.pathIndicesPerSegment) {
+            const visibleSegments = Math.max(0, Math.min(geom.pathSegments, Math.ceil(geom.pathSegments * clamp(eventState.reveal, 0, 1))));
+            indexCount = visibleSegments * geom.pathIndicesPerSegment;
+          }
+          if (indexCount > 0) gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_INT, 0);
+        }
+      }
+
+      function mergedBatchKey(obj) {
+        if (obj.group === "event" || obj.mode !== "triangles" || !obj.geom.indexBuffer) return "";
+        const material = obj.material;
+        const color = material.color;
+        return [
+          obj.group,
+          color[0].toFixed(4),
+          color[1].toFixed(4),
+          color[2].toFixed(4),
+          material.alpha.toFixed(4),
+          (material.glow || 0).toFixed(4),
+          obj.noDepth ? 1 : 0,
+          obj.noCut ? 1 : 0
+        ].join("|");
+      }
+
+      function mergedLineBatchKey(obj) {
+        if (obj.group === "event" || obj.mode !== "lineStrip" || obj.geom.vertexCount < 2) return "";
+        const material = obj.material;
+        const color = material.color;
+        return [
+          "line",
+          obj.group,
+          color[0].toFixed(4),
+          color[1].toFixed(4),
+          color[2].toFixed(4),
+          material.alpha.toFixed(4),
+          (material.glow || 0).toFixed(4),
+          obj.noDepth ? 1 : 0,
+          obj.noCut ? 1 : 0
+        ].join("|");
+      }
+
+      function buildMergedLineBatch(source) {
+        let vertexCount = 0;
+        let lineCount = 0;
+        for (const obj of source) {
+          vertexCount += obj.geom.vertexCount;
+          lineCount += Math.max(0, obj.geom.vertexCount - 1) * 2;
+        }
+        const positions = new Float32Array(vertexCount * 3);
+        const normals = new Float32Array(vertexCount * 3);
+        const lines = new Uint32Array(lineCount);
+        const center = [0, 0, 0];
+        let vertexOffset = 0;
+        let positionOffset = 0;
+        let lineOffset = 0;
+
+        for (const obj of source) {
+          const geom = obj.geom;
+          const model = obj.model;
+          const sourcePositions = geom.cpuPositions;
+          const sourceNormals = geom.cpuNormals;
+          if (!sourcePositions || !sourceNormals) return null;
+          for (let i = 0; i < sourcePositions.length; i += 3) {
+            const x = sourcePositions[i];
+            const y = sourcePositions[i + 1];
+            const z = sourcePositions[i + 2];
+            positions[positionOffset + i] = model[0] * x + model[4] * y + model[8] * z + model[12];
+            positions[positionOffset + i + 1] = model[1] * x + model[5] * y + model[9] * z + model[13];
+            positions[positionOffset + i + 2] = model[2] * x + model[6] * y + model[10] * z + model[14];
+            normals[positionOffset + i] = sourceNormals[i];
+            normals[positionOffset + i + 1] = sourceNormals[i + 1];
+            normals[positionOffset + i + 2] = sourceNormals[i + 2];
+          }
+          for (let i = 0; i < geom.vertexCount - 1; i++) {
+            lines[lineOffset++] = vertexOffset + i;
+            lines[lineOffset++] = vertexOffset + i + 1;
+          }
+          center[0] += obj.center[0];
+          center[1] += obj.center[1];
+          center[2] += obj.center[2];
+          vertexOffset += geom.vertexCount;
+          positionOffset += sourcePositions.length;
+        }
+
+        center[0] /= source.length;
+        center[1] /= source.length;
+        center[2] /= source.length;
+        const representative = {
+          ...source[0],
+          name: `${source[0].name} (${source.length} linhas combinadas)`,
+          geom: uploadGeometry(positions, normals, null, lines, false),
+          model: M4.identity(),
+          center,
+          mode: "lines"
+        };
+        return { representative, center, count: source.length };
+      }
+
+      function buildMergedBatch(source) {
+        let vertexCount = 0;
+        let indexCount = 0;
+        let lineCount = 0;
+        for (const obj of source) {
+          vertexCount += obj.geom.vertexCount;
+          indexCount += obj.geom.indexCount;
+          lineCount += obj.geom.lineCount;
+        }
+
+        const positions = new Float32Array(vertexCount * 3);
+        const normals = new Float32Array(vertexCount * 3);
+        const indices = new Uint32Array(indexCount);
+        const lines = lineCount ? new Uint32Array(lineCount) : null;
+        const center = [0, 0, 0];
+        let vertexOffset = 0;
+        let positionOffset = 0;
+        let indexOffset = 0;
+        let lineOffset = 0;
+
+        for (const obj of source) {
+          const geom = obj.geom;
+          const model = obj.model;
+          const sourcePositions = geom.cpuPositions;
+          const sourceNormals = geom.cpuNormals;
+          const sourceIndices = geom.cpuIndices;
+          if (!sourcePositions || !sourceNormals || !sourceIndices) return null;
+
+          for (let i = 0; i < sourcePositions.length; i += 3) {
+            const x = sourcePositions[i];
+            const y = sourcePositions[i + 1];
+            const z = sourcePositions[i + 2];
+            positions[positionOffset + i] = model[0] * x + model[4] * y + model[8] * z + model[12];
+            positions[positionOffset + i + 1] = model[1] * x + model[5] * y + model[9] * z + model[13];
+            positions[positionOffset + i + 2] = model[2] * x + model[6] * y + model[10] * z + model[14];
+
+            const nx = model[0] * sourceNormals[i] + model[4] * sourceNormals[i + 1] + model[8] * sourceNormals[i + 2];
+            const ny = model[1] * sourceNormals[i] + model[5] * sourceNormals[i + 1] + model[9] * sourceNormals[i + 2];
+            const nz = model[2] * sourceNormals[i] + model[6] * sourceNormals[i + 1] + model[10] * sourceNormals[i + 2];
+            const normalLength = Math.hypot(nx, ny, nz) || 1;
+            normals[positionOffset + i] = nx / normalLength;
+            normals[positionOffset + i + 1] = ny / normalLength;
+            normals[positionOffset + i + 2] = nz / normalLength;
+          }
+
+          for (let i = 0; i < sourceIndices.length; i++) {
+            indices[indexOffset + i] = sourceIndices[i] + vertexOffset;
+          }
+          if (lines && geom.cpuLines) {
+            for (let i = 0; i < geom.cpuLines.length; i++) {
+              lines[lineOffset + i] = geom.cpuLines[i] + vertexOffset;
+            }
+            lineOffset += geom.cpuLines.length;
+          }
+
+          center[0] += obj.center[0];
+          center[1] += obj.center[1];
+          center[2] += obj.center[2];
+          vertexOffset += geom.vertexCount;
+          positionOffset += sourcePositions.length;
+          indexOffset += sourceIndices.length;
+        }
+
+        center[0] /= source.length;
+        center[1] /= source.length;
+        center[2] /= source.length;
+        const representative = {
+          ...source[0],
+          name: `${source[0].name} (${source.length} peças combinadas)`,
+          geom: uploadGeometry(positions, normals, indices, lines, false),
+          model: M4.identity(),
+          center,
+          wire: source.some((obj) => obj.wire)
+        };
+        return { representative, center, count: source.length };
+      }
+
+      function buildDrawPlan(source) {
+        const mergeGroups = new Map();
+        const lineMergeGroups = new Map();
+        const remainingSingles = [];
+        for (const obj of source) {
+          const key = mergedBatchKey(obj);
+          if (key) {
+            let group = mergeGroups.get(key);
+            if (!group) {
+              group = [];
+              mergeGroups.set(key, group);
+            }
+            group.push(obj);
+            continue;
+          }
+          const lineKey = mergedLineBatchKey(obj);
+          if (!lineKey) {
+            remainingSingles.push(obj);
+            continue;
+          }
+          let group = lineMergeGroups.get(lineKey);
+          if (!group) {
+            group = [];
+            lineMergeGroups.set(lineKey, group);
+          }
+          group.push(obj);
+        }
+
+        const mergedBatches = [];
+        for (const group of mergeGroups.values()) {
+          if (group.length < 2) {
+            remainingSingles.push(group[0]);
+            continue;
+          }
+          const merged = buildMergedBatch(group);
+          if (merged) mergedBatches.push(merged);
+          else remainingSingles.push(...group);
+        }
+        for (const group of lineMergeGroups.values()) {
+          if (group.length < 2) {
+            remainingSingles.push(group[0]);
+            continue;
+          }
+          const merged = buildMergedLineBatch(group);
+          if (merged) mergedBatches.push(merged);
+          else remainingSingles.push(...group);
+        }
+        return { mergedBatches, singles: remainingSingles };
+      }
+
+      function disposeDrawPlan(plan) {
+        if (!plan) return;
+        for (const batch of plan.mergedBatches || []) {
+          const geom = batch.representative.geom;
+          if (geom.posBuffer) gl.deleteBuffer(geom.posBuffer);
+          if (geom.normalBuffer) gl.deleteBuffer(geom.normalBuffer);
+          if (geom.indexBuffer) gl.deleteBuffer(geom.indexBuffer);
+          if (geom.lineBuffer) gl.deleteBuffer(geom.lineBuffer);
+        }
+      }
+
+      function drawPlan(plan, alphaScale, pulse, asWire, transparent) {
+        if (!plan) return;
+        const commands = [...(plan.mergedBatches || [])];
+        if (transparent) {
+          commands.sort((a, b) => dist3(b.center, camera.eye) - dist3(a.center, camera.eye));
+        }
+        for (const batch of commands) {
+          const obj = batch.representative;
+          drawObject(obj, alphaScale, isSelected(obj), pulse, asWire);
+        }
+        for (const obj of plan.singles) {
+          drawObject(obj, alphaScale, isSelected(obj), pulse, asWire);
         }
       }
 
@@ -3494,7 +4077,8 @@
 
       function updateEventState(now) {
         const loopMs = EVENT_TIMING.loopMs;
-        const elapsed = settings.playing ? ((now - settings.eventStart) % loopMs) : (settings.pausedPhase || 0) * loopMs;
+        const rawElapsed = settings.playing ? Math.max(0, now - settings.eventStart) : (settings.pausedPhase || 0) * loopMs;
+        const elapsed = settings.externalTracks ? Math.min(rawElapsed, loopMs * 0.982) : rawElapsed % loopMs;
         const phase = clamp(elapsed / loopMs, 0, 1);
         const impact = EVENT_TIMING.impactMs / loopMs;
         const revealStart = impact + 0.035;
@@ -3504,7 +4088,6 @@
         const beam = clamp(phase / impact, 0, 1);
         const reveal = phase < revealStart ? 0 : clamp((phase - revealStart) / (revealEnd - revealStart), 0, 1);
         const fade = phase > fadeStart ? 1 - clamp((phase - fadeStart) / (1 - fadeStart), 0, 1) : 1;
-        const wave = clamp((phase - impact) / 0.52, 0, 1);
         const pauseWaveRaw = !settings.playing && settings.pauseWaveStart ? (now - settings.pauseWaveStart) / 640 : 2;
         const pauseWave = clamp(pauseWaveRaw, 0, 1);
         const pauseWaveFade = pauseWaveRaw <= 1 ? 1 - pauseWaveRaw : 0;
@@ -3514,7 +4097,6 @@
           flash,
           reveal,
           fade,
-          wave,
           pauseWave,
           pauseWaveFade,
           dim: clamp(0.2 + reveal * 0.12 + flash * 0.62, 0.2, 0.96),
@@ -3545,15 +4127,20 @@
           return 0;
         }
         if ((obj.eventDrawHead || obj.eventPath) && !eventParticlePassesFilter(obj.eventParticle)) return 0;
+        if (hasLoadedEventTracks()) {
+          if (obj.eventDrawHead) return 0.78;
+          if (obj.eventPath) return 1;
+        }
         if (obj.eventDrawHead) {
           return eventState.reveal > 0.005 && eventState.reveal < 0.998 ? 0.7 * eventState.fade : 0;
         }
         if (obj.eventBeam) {
           const afterImpact = clamp((eventState.phase - (EVENT_TIMING.impactMs / EVENT_TIMING.loopMs)) / 0.08, 0, 1);
-          return obj.beamT <= eventState.beam ? 1 - afterImpact : 0;
+          const tail = clamp(1 - Math.max(0, eventState.beam - obj.beamT) * 4.4, 0.06, 1);
+          const alpha = obj.eventBeamCloud ? 0.62 : 0.76;
+          return obj.beamT <= eventState.beam ? alpha * tail * (1 - afterImpact) : 0;
         }
         if (obj.eventFlash) return eventState.flash * 0.88;
-        if (obj.eventPulseShell) return 0;
         if (obj.eventPath) {
           const lead = eventState.reveal - obj.eventStart;
           return clamp(lead * 46, 0, 1) * eventState.fade;
@@ -3566,7 +4153,7 @@
         if (obj.group !== "event") return glow;
         if (obj.eventDrawHead) return settings.focusedParticle !== null ? glow + 1.1 : glow + 1.1 + eventState.flash * 1.1;
         if (obj.eventFlash) return glow + eventState.flash * 3.8;
-        if (obj.eventBeam) return glow + eventState.flash * 2.1;
+        if (obj.eventBeam) return glow + eventState.flash * 0.35;
         if (obj.eventPath && settings.focusedParticle === obj.eventParticle) glow += 1.2;
         return glow;
       }
@@ -3575,7 +4162,7 @@
         if (obj.eventDrawHead) {
           const particle = eventParticles[obj.eventParticle];
           if (!particle) return obj.model;
-          const p = samplePath(particle.points, eventState.reveal);
+          const p = samplePath(particle.points, hasLoadedEventTracks() ? 1 : eventState.reveal);
           obj.center = p;
           const s = settings.focusedParticle !== null ? 1.0 : 1.0 + eventState.flash * 0.08;
           return compose(p, [0, 0, 0], [s, s, s]);
@@ -3673,7 +4260,9 @@
           setSectionState(!(settings.section > 0.01));
         });
         document.getElementById("fullTool").addEventListener("click", () => {
-          if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+          if (document.body.classList.contains("embedded")) {
+            postAtlasParent("toggleFullscreen", {});
+          } else if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
           else document.exitFullscreen().catch(() => {});
         });
         document.getElementById("togglePanel").addEventListener("click", (event) => {
@@ -4009,6 +4598,11 @@
       }
 
       function frame(now) {
+        frameRequest = 0;
+        if (glContextLost || document.hidden || !canvasActive) return;
+        requestNextFrame();
+        if (now - lastRenderedAt < targetFrameMs) return;
+        lastRenderedAt = now;
         const dt = Math.min(0.05, (now - lastTime) / 1000);
         lastTime = now;
         updateEventState(now);
@@ -4018,7 +4612,6 @@
         settings.explode += (settings.explodeTarget - settings.explode) * Math.min(1, dt * speed);
         if (Math.abs(settings.explodeTarget - settings.explode) < 0.002) settings.explode = settings.explodeTarget;
         render(now);
-        requestAnimationFrame(frame);
       }
 
       function render(now) {
@@ -4034,42 +4627,116 @@
         gl.uniform1f(loc.cutAmount, settings.section);
         gl.uniform1i(loc.cutOn, settings.section > 0.01 ? 1 : 0);
 
-        const visible = objects.filter(visibleObject);
+        const lists = renderLists(now);
+        const visible = lists.visible;
         const pulse = eventState.flash;
-
-        const opaque = [];
-        const transparent = [];
-        for (const obj of visible) {
-          const alpha = obj.material.alpha;
-          if (obj.noDepth || alpha < 0.82 || obj.group === "cavern" || obj.group === "platforms" || obj.group === "walkways" || obj.group === "towers" || obj.group === "hsPlatform" || obj.group === "hoPlatform" || (settings.explode > 0.54 && isExplodeScaffoldGroup(obj.group))) transparent.push(obj);
-          else opaque.push(obj);
-        }
+        const useMergedGeometry = settings.explode < 0.001;
 
         gl.disable(gl.BLEND);
         gl.depthMask(true);
-        for (const obj of opaque) {
-          drawObject(obj, 1, isSelected(obj), pulse, false);
+        if (useMergedGeometry) {
+          drawPlan(lists.opaquePlan, 1, pulse, false, false);
+        } else {
+          for (const obj of lists.opaque) {
+            drawObject(obj, 1, isSelected(obj), pulse, false);
+          }
         }
 
         gl.enable(gl.BLEND);
-        transparent.sort((a, b) => {
-          const da = dist3(add3(a.center, explodeOffset(a.group, a.center)), camera.eye);
-          const db = dist3(add3(b.center, explodeOffset(b.group, b.center)), camera.eye);
-          return db - da;
-        });
-        for (const obj of transparent) {
-          drawObject(obj, 1, isSelected(obj), pulse, false);
+        if (useMergedGeometry) {
+          drawPlan(lists.transparentPlan, 1, pulse, false, true);
+        } else {
+          for (const obj of lists.transparent) {
+            drawObject(obj, 1, isSelected(obj), pulse, false);
+          }
         }
 
         gl.enable(gl.BLEND);
         gl.depthMask(false);
-        for (const obj of visible) {
-          if (settings.wire || obj.wire) drawObject(obj, 0.7, isSelected(obj), pulse, true);
+        if (useMergedGeometry) {
+          drawPlan(lists.wirePlan, 0.7, pulse, true, true);
+        } else {
+          for (const obj of visible) {
+            if (settings.wire || obj.wire) drawObject(obj, 0.7, isSelected(obj), pulse, true);
+          }
         }
         gl.depthMask(true);
         drawAxis();
+        gl.enable(gl.BLEND);
+        gl.depthMask(false);
+        if (settings.trackXray) gl.disable(gl.DEPTH_TEST);
+        else gl.enable(gl.DEPTH_TEST);
+        for (const obj of lists.event) drawObject(obj, 1, isSelected(obj), pulse, false);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthMask(true);
         updateLabels(now);
         document.getElementById("loading").classList.add("done");
+      }
+
+      function renderLists(now) {
+        const visibilityBits = [...groups.values()]
+          .map((group) => group.visible ? "1" : "0")
+          .join("");
+        const key = [
+          objects.length,
+          settings.grid ? 1 : 0,
+          settings.event ? 1 : 0,
+          settings.wire ? 1 : 0,
+          settings.explode > 0.54 ? 1 : 0,
+          settings.explode > 0.95 ? 1 : 0,
+          visibilityBits
+        ].join("|");
+
+        if (key !== renderListKey) {
+          renderListKey = key;
+          disposeDrawPlan(cachedOpaquePlan);
+          disposeDrawPlan(cachedTransparentPlan);
+          disposeDrawPlan(cachedWirePlan);
+          cachedVisible = objects.filter(visibleObject);
+          cachedOpaque = [];
+          cachedTransparent = [];
+          cachedEvent = [];
+          for (const obj of cachedVisible) {
+            if (obj.group === "event") {
+              cachedEvent.push(obj);
+              continue;
+            }
+            const alpha = obj.material.alpha;
+            const isTransparent = obj.noDepth
+              || alpha < 0.82
+              || obj.group === "cavern"
+              || obj.group === "platforms"
+              || obj.group === "walkways"
+              || obj.group === "towers"
+              || obj.group === "hsPlatform"
+              || obj.group === "hoPlatform"
+              || (settings.explode > 0.54 && isExplodeScaffoldGroup(obj.group));
+            (isTransparent ? cachedTransparent : cachedOpaque).push(obj);
+          }
+          cachedOpaquePlan = buildDrawPlan(cachedOpaque);
+          cachedTransparentPlan = buildDrawPlan(cachedTransparent);
+          cachedWirePlan = buildDrawPlan(cachedVisible.filter((obj) => obj.group !== "event" && (settings.wire || obj.wire)));
+          lastTransparentSortAt = -Infinity;
+        }
+
+        const sortInterval = softwareRenderer ? 240 : 90;
+        if (now - lastTransparentSortAt >= sortInterval) {
+          cachedTransparent.sort((a, b) => {
+            const da = dist3(add3(a.center, explodeOffset(a.group, a.center)), camera.eye);
+            const db = dist3(add3(b.center, explodeOffset(b.group, b.center)), camera.eye);
+            return db - da;
+          });
+          lastTransparentSortAt = now;
+        }
+        return {
+          visible: cachedVisible,
+          opaque: cachedOpaque,
+          transparent: cachedTransparent,
+          event: cachedEvent,
+          opaquePlan: cachedOpaquePlan,
+          transparentPlan: cachedTransparentPlan,
+          wirePlan: cachedWirePlan
+        };
       }
 
       function isSelected(obj) {

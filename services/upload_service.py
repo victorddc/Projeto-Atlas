@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from flask import current_app, request
 import os
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 from werkzeug.utils import secure_filename
 
-from utils.trackml_reader import scan_trackml_events
+from utils.trackml_reader import TRACKML_SUFFIXES, event_id_from_name, scan_trackml_events, suffix_from_name
 
 
 def _clear_upload_folder(upload_folder):
@@ -29,12 +31,17 @@ def _save_zip(file, upload_folder):
     temp_path = os.path.join(upload_folder, filename)
     file.save(temp_path)
     extracted = []
+    invalid = []
     with zipfile.ZipFile(temp_path) as zf:
         for member in zf.namelist():
             name = os.path.basename(member)
-            if not name.lower().endswith(".csv"):
+            if not name:
                 continue
-            if not name.lower().startswith("event"):
+            if not name.lower().endswith(".csv"):
+                invalid.append(name)
+                continue
+            if not event_id_from_name(name) or not suffix_from_name(name):
+                invalid.append(name)
                 continue
             target = os.path.join(upload_folder, secure_filename(name))
             with zf.open(member) as src, open(target, "wb") as dst:
@@ -44,7 +51,7 @@ def _save_zip(file, upload_folder):
         os.remove(temp_path)
     except OSError:
         pass
-    return extracted
+    return extracted, invalid
 
 
 def process_root_upload():
@@ -63,26 +70,69 @@ def process_root_upload():
 
     upload_folder = current_app.config["UPLOAD_FOLDER"]
     os.makedirs(upload_folder, exist_ok=True)
-    removed_previous = _clear_upload_folder(upload_folder)
+    parent = str(Path(upload_folder).resolve().parent)
+    removed_previous = []
+    with tempfile.TemporaryDirectory(prefix="trackml-stage-", dir=parent) as staging_folder:
+        saved = []
+        invalid_names = []
+        for file in files:
+            name = secure_filename(file.filename)
+            if name.lower().endswith(".zip"):
+                extracted, invalid = _save_zip(file, staging_folder)
+                saved.extend(extracted)
+                invalid_names.extend(invalid)
+                continue
+            if not name.lower().endswith(".csv"):
+                invalid_names.append(name)
+                continue
+            if not event_id_from_name(name) or not suffix_from_name(name):
+                invalid_names.append(name)
+                continue
+            filepath = os.path.join(staging_folder, name)
+            file.save(filepath)
+            saved.append(name)
 
-    saved = []
-    for file in files:
-        name = secure_filename(file.filename)
-        if name.lower().endswith(".zip"):
-            saved.extend(_save_zip(file, upload_folder))
-            continue
-        if not name.lower().endswith(".csv"):
-            continue
-        filepath = os.path.join(upload_folder, name)
-        file.save(filepath)
-        saved.append(name)
+        if invalid_names:
+            return {
+                "error": "Arquivo fora do padrão TrackML. Use nomes como event000001000-hits.csv, event000001000-truth.csv, event000001000-particles.csv e event000001000-cells.csv.",
+                "invalid_files": invalid_names,
+                "validated_files": saved,
+                "active_dataset_preserved": True,
+            }, 400
+
+        groups = {}
+        for name in saved:
+            eid = event_id_from_name(name)
+            suffix = suffix_from_name(name)
+            if eid and suffix:
+                groups.setdefault(eid, set()).add(suffix)
+        incomplete = {
+            eid: sorted(set(TRACKML_SUFFIXES) - suffixes)
+            for eid, suffixes in groups.items()
+            if set(TRACKML_SUFFIXES) - suffixes
+        }
+        if incomplete:
+            return {
+                "error": "Grupo TrackML incompleto ou misturado. Envie hits, truth, particles e cells do mesmo event_id para cada evento.",
+                "missing_by_event": incomplete,
+                "validated_files": saved,
+                "active_dataset_preserved": True,
+            }, 400
+
+        staged_events = scan_trackml_events(staging_folder)
+        if not staged_events:
+            return {
+                "error": "Arquivos enviados, mas nenhum evento TrackML completo foi encontrado. Envie hits, truth, particles e cells do mesmo event_id.",
+                "validated_files": saved,
+                "active_dataset_preserved": True,
+            }, 400
+
+        removed_previous = _clear_upload_folder(upload_folder)
+        for staged_path in Path(staging_folder).iterdir():
+            if staged_path.is_file():
+                shutil.move(str(staged_path), str(Path(upload_folder) / staged_path.name))
 
     events = scan_trackml_events(upload_folder)
-    if not events:
-        return {
-            "error": "Arquivos enviados, mas nenhum evento TrackML completo foi encontrado. Envie pelo menos hits.csv e truth.csv do mesmo evento.",
-            "saved": saved,
-        }, 400
 
     current_app.config["TRACKML_UPLOAD_FOLDER"] = upload_folder
     current_app.config["ROOT_FILE_PATH"] = None  # compatibilidade: não usamos mais ROOT

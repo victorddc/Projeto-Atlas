@@ -10,8 +10,10 @@ import pandas as pd
 from utils.trackml_reader import read_event, scan_trackml_events, particle_kinematics, cell_sums
 
 MM_TO_CM = 0.1
-COLORS = ["#38bdf8", "#22c55e", "#f59e0b", "#d946ef", "#ef4444", "#f97316"]
+COLORS = ["#00d9ff", "#20f58b", "#ffd21f", "#d95cff", "#ff3b64", "#ff8a24"]
 TYPE_ORDER = ["track_quality", "track_central", "track_forward", "track_lowpt", "track_sparse", "track_noise"]
+ETA_PHI_BINS = (128, 96)
+ETA_PHI_RANGE = ((-3.0, 3.0), (-np.pi, np.pi))
 TYPE_TO_LABEL = {
     "track_quality": "Trajetória de alta qualidade",
     "track_central": "Trajetória central",
@@ -54,6 +56,72 @@ def _track_type(nhits: int, pt: float, eta: float = 0.0) -> str:
     return "track_sparse"
 
 
+def _empty_heatmap_bucket() -> dict:
+    return {
+        "eta": [],
+        "phi": [],
+        "weight": [],
+        "raw_hit_count": 0,
+        "plotted_hit_count": 0,
+        "aggregated": True,
+        "aggregation": "eta_phi_weighted_histogram",
+        "bin_counts": {"eta": ETA_PHI_BINS[0], "phi": ETA_PHI_BINS[1]},
+        "eta_range": list(ETA_PHI_RANGE[0]),
+        "phi_range": [float(ETA_PHI_RANGE[1][0]), float(ETA_PHI_RANGE[1][1])],
+        "weight_definition": "ocupacao_por_hit_mais_log1p_sinal_das_celulas",
+    }
+
+
+def _aggregate_eta_phi_hits(hits: pd.DataFrame, cell_map: Dict[int, float]) -> dict:
+    """Aggregate all selected hits without shipping one JSON triple per hit."""
+    bucket = _empty_heatmap_bucket()
+    bucket["raw_hit_count"] = int(len(hits))
+    if hits.empty:
+        return bucket
+
+    x = hits["x"].to_numpy(dtype=np.float64, copy=False) * MM_TO_CM
+    y = hits["y"].to_numpy(dtype=np.float64, copy=False) * MM_TO_CM
+    z = hits["z"].to_numpy(dtype=np.float64, copy=False) * MM_TO_CM
+    radius = np.hypot(x, y)
+    theta = np.arctan2(radius, z)
+    theta = np.clip(theta, 1e-9, np.pi - 1e-9)
+    eta = -np.log(np.tan(theta / 2.0))
+    phi = np.arctan2(y, x)
+
+    if cell_map:
+        signal = hits["hit_id"].map(cell_map).fillna(0.0).to_numpy(dtype=np.float64, copy=False)
+        # Every hit contributes occupancy 1; the cell signal only increases its weight.
+        weights = 1.0 + np.log1p(np.maximum(signal, 0.0))
+    else:
+        weights = np.ones(len(hits), dtype=np.float64)
+
+    valid = (
+        np.isfinite(eta)
+        & np.isfinite(phi)
+        & np.isfinite(weights)
+        & (eta >= ETA_PHI_RANGE[0][0])
+        & (eta <= ETA_PHI_RANGE[0][1])
+    )
+    bucket["plotted_hit_count"] = int(valid.sum())
+    if not np.any(valid):
+        return bucket
+
+    histogram, eta_edges, phi_edges = np.histogram2d(
+        eta[valid],
+        phi[valid],
+        bins=ETA_PHI_BINS,
+        range=ETA_PHI_RANGE,
+        weights=weights[valid],
+    )
+    eta_indices, phi_indices = np.nonzero(histogram > 0)
+    eta_centers = (eta_edges[:-1] + eta_edges[1:]) * 0.5
+    phi_centers = (phi_edges[:-1] + phi_edges[1:]) * 0.5
+    bucket["eta"] = eta_centers[eta_indices].astype(float).tolist()
+    bucket["phi"] = phi_centers[phi_indices].astype(float).tolist()
+    bucket["weight"] = histogram[eta_indices, phi_indices].astype(float).tolist()
+    return bucket
+
+
 def _sort_hits_for_particle(df: pd.DataFrame, kin: dict) -> pd.DataFrame:
     if df.empty:
         return df
@@ -77,7 +145,7 @@ def build_trackml_simulation(upload_folder: str, start_event: int = 0, n_events:
     selected_indices = list(range(start_event, min(start_event+n_events, len(events))))
     all_objects = []
     summaries = []
-    heatmap_points = {"pixel": {"eta": [], "phi": [], "weight": []}, "strip": {"eta": [], "phi": [], "weight": []}}
+    heatmap_points = {"pixel": _empty_heatmap_bucket(), "strip": _empty_heatmap_bucket()}
     for event_index in selected_indices:
         data = read_event(upload_folder, event_index)
         event_id = data["event"]["event_id"]
@@ -88,18 +156,18 @@ def build_trackml_simulation(upload_folder: str, start_event: int = 0, n_events:
         kin_map = particle_kinematics(particles)
         cell_map = cell_sums(cells)
         merged = truth.merge(hits, on="hit_id", how="left", suffixes=("", "_hit"))
-        # Mapa η-φ baseado nos hits reais do TrackML, não em valores inventados.
-        # Volumes internos/centrais são aproximados como pixel; volumes externos/endcaps como strip.
-        for hr in hits.itertuples(index=False):
-            hx, hy, hz = float(hr.x) * MM_TO_CM, float(hr.y) * MM_TO_CM, float(hr.z) * MM_TO_CM
-            eta_h = _eta_from_xyz(hx, hy, hz)
-            phi_h = _wrap_phi(math.atan2(hy, hx))
-            vol = int(getattr(hr, "volume_id", 0))
-            bucket = "pixel" if vol in (7, 8, 9) else "strip"
-            weight = float(cell_map.get(int(hr.hit_id), 1.0)) if cell_map else 1.0
-            heatmap_points[bucket]["eta"].append(eta_h)
-            heatmap_points[bucket]["phi"].append(phi_h)
-            heatmap_points[bucket]["weight"].append(weight)
+        # Volumes 7, 8 e 9 formam o pixel TrackML; os demais volumes rastreadores
+        # entram como strip. O histograma usa todos os hits e preserva contagens
+        # exatas, mas envia apenas células ocupadas para manter a interface leve.
+        pixel_mask = hits["volume_id"].astype(np.int64).isin((7, 8, 9))
+        for bucket_name, subset in (("pixel", hits[pixel_mask]), ("strip", hits[~pixel_mask])):
+            aggregated = _aggregate_eta_phi_hits(subset, cell_map)
+            target = heatmap_points[bucket_name]
+            target["eta"].extend(aggregated["eta"])
+            target["phi"].extend(aggregated["phi"])
+            target["weight"].extend(aggregated["weight"])
+            target["raw_hit_count"] += int(aggregated["raw_hit_count"])
+            target["plotted_hit_count"] += int(aggregated["plotted_hit_count"])
         real = merged[merged["particle_id"].astype(np.int64) != 0].copy()
         # Escolhe trajetórias reais do TrackML, mas preservando diversidade visual por classe.
         # Se pegarmos apenas as tracks com mais hits, quase tudo vira "alta qualidade" (azul),
@@ -199,9 +267,9 @@ def build_trackml_simulation(upload_folder: str, start_event: int = 0, n_events:
         "start_event": int(start_event),
         "n_events": len(selected_indices),
         "total_events": len(events),
-        "profile": {"name": "TrackML", "source": "TrackML CSV", "b_field_t": 2.0, "pt_scale_to_gev": 1.0},
+        "profile": {"name": "TrackML", "source": "TrackML CSV", "pt_scale_to_gev": 1.0},
         "tree_key": "TrackML CSV",
         "objects": all_objects,
         "event_summaries": summaries,
-        "heatmap_points": heatmap_points if selected_indices else {"pixel": {"eta": [], "phi": [], "weight": []}, "strip": {"eta": [], "phi": [], "weight": []}},
+        "heatmap_points": heatmap_points if selected_indices else {"pixel": _empty_heatmap_bucket(), "strip": _empty_heatmap_bucket()},
     }
